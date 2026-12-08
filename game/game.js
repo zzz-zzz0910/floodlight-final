@@ -54,10 +54,15 @@ const state = {
   possession: 'home',       // who last touched the ball
   possHome: 0, possAway: 0,
   shotsHome: 0, shotsAway: 0,
+  savesHome: 0, savesAway: 0,
   goalFlash: 0,             // 0..1 lamp flare after a goal
   whistleAt: 0,
   lastTick: 0,
   kickoffTimer: 0,
+  kickoffHold: 0,           // seconds after a kickoff during which the AI lays off instead of charging
+  settleTimer: 0,           // seconds after a kickoff when the defence presses at full tilt and nobody sprints off the spot with the ball
+  kickoffTaker: -1,         // who took the kickoff — they lay the ball off within half a second, human or AI
+  autoLayoff: 0,            // countdown to that forced lay-off
   commentIndex: 0,
 };
 
@@ -75,6 +80,7 @@ function makePlayer(team, role, num, x, y) {
     homeX: x, homeY: y,
     speed: role === 'FW' ? 235 : role === 'MF' ? 225 : role === 'DF' ? 215 : 200,
     kickCooldown: 0,
+    passCooldown: 0,
     press: 0,
   };
 }
@@ -222,10 +228,15 @@ canvas.addEventListener('click', (e) => {
 /* ---------------- match flow ---------------- */
 
 function resetPositions(kickoffTeam) {
-  for (const p of players) { p.x = p.homeX; p.y = p.homeY; p.vx = 0; p.vy = 0; p.kickCooldown = 0; }
+  for (const p of players) { p.x = p.homeX; p.y = p.homeY; p.vx = 0; p.vy = 0; p.kickCooldown = 0; p.passCooldown = 0; }
   ball.x = W / 2; ball.y = midY; ball.vx = 0; ball.vy = 0; ball.z = 0; ball.vz = 0; ball.trail = [];
+  ball.shotErr = 0;
+  state.kickoffHold = 1.2; // the kickoff taker lays the ball off instead of sprinting at goal
+  state.settleTimer = 3; // the restart is contested at once: full press, no sprinting off the spot
   ball.carrier = kickoffTeam === 0 ? 4 : 9;
   state.controlled = kickoffTeam === 0 ? 4 : 9;
+  state.kickoffTaker = ball.carrier;
+  state.autoLayoff = 0.4; // the taker lays it off within half a second — nobody dribbles from the spot
   state.stamina = 100;
 }
 
@@ -235,6 +246,7 @@ function startMatch() {
   state.timeLeft = MATCH_SECONDS;
   state.lampsLit = 0;
   state.shotsHome = 0; state.shotsAway = 0;
+  state.savesHome = 0; state.savesAway = 0;
   state.possHome = 0; state.possAway = 0;
   state.banner = null; state.goalFlash = 0;
   state.commentIndex = 0;
@@ -257,6 +269,8 @@ function celebrateGoal(scoringTeam) {
     playCheer();
   } else {
     state.scoreAway++;
+    // an away goal blows one lamp out: the night gets darker again
+    state.lampsLit = Math.max(0, state.lampsLit - 1);
     state.banner = { text: 'GOAL!', sub: '客队扳回一城！灯光又暗了几分……' };
     playCheer();
   }
@@ -295,12 +309,26 @@ function shootOrPass() {
 
 function shootBall(playerIndex, target, power, isShot) {
   const p = players[playerIndex];
+  if (isShot) {
+    // a shot taken with a defender on the shooter's back is rushed: it can miss wide.
+    // close-range finishes stay dangerous even under pressure, so the error shrinks
+    // as the shooter gets closer to goal.
+    let foeD = Infinity;
+    for (const q of players) {
+      if (q.team !== p.team) foeD = Math.min(foeD, dist(p.x, p.y, q.x, q.y));
+    }
+    const shotD = Math.hypot(target.x - ball.x, target.y - ball.y);
+    const err = shotD < 220 ? 40 : 70;
+    if (foeD < 80) target = { x: target.x, y: target.y + (Math.random() * 2 - 1) * err };
+  }
   const dx = target.x - ball.x, dy = target.y - ball.y;
   const d = Math.hypot(dx, dy) || 1;
   const sp = Math.min(power, 720);
   ball.vx = (dx / d) * sp;
   ball.vy = (dy / d) * sp;
   ball.vz = isShot ? 260 : 60; // shots rise, passes stay low
+  // a shot's placement error: the keeper reads it slightly wrong and dives off-line
+  ball.shotErr = isShot ? (Math.random() * 2 - 1) * 65 : 0;
   ball.carrier = -1;
   p.kickCooldown = 0.6;
   if (isShot) {
@@ -338,6 +366,7 @@ function nearestToBall(team) {
   let best = -1, bestD = Infinity;
   const from = team === 0 ? 0 : 5;
   for (let i = from; i < from + 5; i++) {
+    if (players[i].role === 'GK') continue; // the keeper holds his line, never chases
     const d = dist(ball.x, ball.y, players[i].x, players[i].y);
     if (d < bestD) { bestD = d; best = i; }
   }
@@ -384,26 +413,120 @@ function updateAI(dt) {
   for (let i = 0; i < players.length; i++) {
     const p = players[i];
     p.kickCooldown = Math.max(0, p.kickCooldown - dt);
+    p.passCooldown = Math.max(0, p.passCooldown - dt);
     if (p.team === 0 && i === state.controlled) continue; // human
     if (ball.carrier === i) {
+      if (p.role === 'GK') {
+        // a keeper who traps it distributes at once, never dribbles upfield
+        let mate = -1, mateD = Infinity;
+        for (let j = 0; j < 5; j++) {
+          const q = players[(p.team === 0 ? 0 : 5) + j];
+          if (q === p) continue;
+          const d = dist(p.x, p.y, q.x, q.y);
+          if (d < mateD) { mateD = d; mate = (p.team === 0 ? 0 : 5) + j; }
+        }
+        if (mate >= 0) shootBall(i, { x: players[mate].x, y: players[mate].y }, 520, false);
+        continue;
+      }
+      // kickoff: lay it off to midfield at once, no free sprint at the keeper
+      if (state.kickoffHold > 0 && p.kickCooldown <= 0) {
+        const mf = players[(p.team === 0 ? 0 : 5) + 3];
+        shootBall(i, { x: mf.x + mf.vx * 0.25, y: mf.y + mf.vy * 0.25 }, 520, false);
+        state.kickoffHold = 0;
+        continue;
+      }
       // dribble toward the goal we attack
       const target = goalTarget(p.team);
       const tx = target.x, ty = clamp(ball.y + (target.y - ball.y) * 0.4, PITCH.y + 40, PITCH.y + PITCH.h - 40);
-      steerPlayer(p, tx, ty, dt, 0.92);
-      // shoot when in range
+      // pressed by a defender: lay it off to the furthest-forward teammate instead
+      let nearestFoe = Infinity;
+      for (let j = 0; j < players.length; j++) {
+        if (players[j].team === p.team) continue;
+        nearestFoe = Math.min(nearestFoe, dist(p.x, p.y, players[j].x, players[j].y));
+      }
+      if (nearestFoe < 75 && p.kickCooldown <= 0) {
+        let mate = -1, bestAhead = -Infinity;
+        for (let j = 0; j < players.length; j++) {
+          const q = players[j];
+          if (q.team !== p.team || q === p || q.role === 'GK') continue;
+          const ahead = p.team === 0 ? q.x - p.x : p.x - q.x;
+          if (ahead > 40 && ahead > bestAhead && dist(p.x, p.y, q.x, q.y) < 480) { bestAhead = ahead; mate = j; }
+        }
+        if (mate >= 0) {
+          shootBall(i, { x: players[mate].x + players[mate].vx * 0.25, y: players[mate].y + players[mate].vy * 0.25 }, 520, false);
+          continue;
+        }
+      }
+      // build-up: outside shooting range, feed an open teammate further forward
+      // instead of dribbling alone into the press — midfielders look for it most
+      const dGoalNow = dist(p.x, p.y, target.x, midY);
+      const passUrge = p.role === 'MF' ? 0.8 : p.role === 'FW' ? 0.5 : 0.65;
+      if (dGoalNow > 300 && p.kickCooldown <= 0 && p.passCooldown <= 0 && Math.random() < passUrge) {
+        let mate = -1, bestGain = 60;
+        for (let j = 0; j < players.length; j++) {
+          const q = players[j];
+          if (q.team !== p.team || q === p || q.role === 'GK') continue;
+          const ahead = p.team === 0 ? q.x - p.x : p.x - q.x;
+          const gain = dGoalNow - dist(q.x, q.y, target.x, midY);
+          // only feed a teammate who is open and clearly further forward
+          if (ahead > 60 && gain > bestGain && dist(p.x, p.y, q.x, q.y) < 520) {
+            let foeD = Infinity;
+            for (let k = 0; k < players.length; k++) {
+              if (players[k].team === p.team) continue;
+              foeD = Math.min(foeD, dist(q.x, q.y, players[k].x, players[k].y));
+            }
+            if (foeD > 70) { bestGain = gain; mate = j; }
+          }
+        }
+        if (mate >= 0) {
+          shootBall(i, { x: players[mate].x + players[mate].vx * 0.25, y: players[mate].y + players[mate].vy * 0.25 }, 520, false);
+          p.passCooldown = 1.2;
+          continue;
+        } else {
+          p.passCooldown = 0.5; // no lane this time; try again shortly
+        }
+      }
+      steerPlayer(p, tx, ty, dt, 0.86);
+      // shoot when in range — closer than before, so the press has time to arrive
       const dGoal = dist(p.x, p.y, target.x, midY);
-      if (p.kickCooldown <= 0 && dGoal < 340) {
+      if (p.kickCooldown <= 0 && dGoal < 260) {
         shootBall(i, goalTarget(p.team), 620 + Math.random() * 60, true);
+      }
+      continue;
+    }
+    if (p.role === 'GK') {
+      // hold the line; dive across when a shot is flying at our goal
+      const ownGoalX = p.team === 0 ? PITCH.x : PITCH.x + PITCH.w;
+      const incoming = ball.carrier === -1 && Math.hypot(ball.vx, ball.vy) > 260 &&
+        (p.team === 0 ? ball.vx < -60 : ball.vx > 60) &&
+        Math.abs(ball.x - ownGoalX) < 520;
+      if (incoming) {
+        const t = Math.abs(ball.x - ownGoalX) / Math.max(60, Math.abs(ball.vx));
+        const predY = clamp(ball.y + ball.vy * t + (ball.shotErr || 0), midY - 72, midY + 72);
+        steerPlayer(p, ownGoalX + (p.team === 0 ? 14 : -14), predY, dt, 1.7);
+      } else {
+        const s = defendSpot(p);
+        steerPlayer(p, s.x, s.y, dt, 1.05);
       }
       continue;
     }
     if (p.team === 0) {
       if (homeHasBall) { const s = supportSpot(p); steerPlayer(p, s.x, s.y, dt, 0.75); }
-      else if (i === chaserHome) steerPlayer(p, ball.x, ball.y, dt, 1.0);
+      else if (i === chaserHome) {
+        // press hard when the ball is in our half, hardest near our goal: no free run at the keeper
+        // right after a kickoff the press is full-pitch — the restart must be contested at once
+        const dGoal = Math.abs(ball.x - PITCH.x);
+        const press = state.settleTimer > 0 ? 1.35 : dGoal < 350 ? 1.35 : ball.x < W / 2 + 100 ? 1.18 : 1.0;
+        steerPlayer(p, ball.x, ball.y, dt, press);
+      }
       else { const s = defendSpot(p); steerPlayer(p, s.x, s.y, dt, 0.8); }
     } else {
       if (awayHasBall) { const s = supportSpot(p); steerPlayer(p, s.x, s.y, dt, 0.75); }
-      else if (i === chaserAway) steerPlayer(p, ball.x, ball.y, dt, 1.0);
+      else if (i === chaserAway) {
+        const dGoal = Math.abs(ball.x - (PITCH.x + PITCH.w));
+        const press = state.settleTimer > 0 ? 1.35 : dGoal < 350 ? 1.35 : ball.x > W / 2 - 100 ? 1.18 : 1.0;
+        steerPlayer(p, ball.x, ball.y, dt, press);
+      }
       else { const s = defendSpot(p); steerPlayer(p, s.x, s.y, dt, 0.8); }
     }
   }
@@ -420,10 +543,13 @@ function updatePlayerControlled(dt) {
   if (keys['a'] || keys['arrowleft']) ix -= 1;
   if (keys['d'] || keys['arrowright']) ix += 1;
   const len = Math.hypot(ix, iy) || 1;
-  const sprinting = (keys['shift']) && state.stamina > 1 && (ix !== 0 || iy !== 0);
+  const sprinting = (keys['shift']) && state.stamina > 1 && (ix !== 0 || iy !== 0) &&
+    !(ball.carrier === state.controlled && state.settleTimer > 0); // no sprinting straight off the kickoff spot with the ball
   if (sprinting) state.stamina = Math.max(0, state.stamina - 28 * dt);
   else state.stamina = Math.min(100, state.stamina + 16 * dt);
-  const sp = me.speed * (sprinting ? 1.45 : 1);
+  me.sprinting = sprinting;
+  // sprinting with the ball is a heavy touch: a carrier cannot outrun a press
+  const sp = me.speed * (sprinting ? (ball.carrier === state.controlled ? 1.18 : 1.45) : 1);
   const tx = (ix / len) * sp, ty = (iy / len) * sp;
   me.vx += (tx - me.vx) * Math.min(1, dt * 10);
   me.vy += (ty - me.vy) * Math.min(1, dt * 10);
@@ -456,6 +582,22 @@ function updateBall(dt) {
   ball.trail = ball.trail.filter((t) => t.a > 0);
 
   const speed = Math.hypot(ball.vx, ball.vy);
+  // goalkeeper save: a set keeper parries a fast ball on target
+  if (speed > 240) {
+    for (const g of [players[0], players[5]]) {
+      const gx = g.team === 0 ? PITCH.x : PITCH.x + PITCH.w;
+      const incoming = g.team === 0 ? ball.vx < -60 : ball.vx > 60;
+      if (!incoming) continue;
+      if (Math.abs(ball.x - gx) < 70 && Math.abs(ball.y - g.y) < 30) {
+        ball.vx = (g.team === 0 ? 1 : -1) * (280 + Math.random() * 140);
+        ball.vy = (Math.random() < 0.5 ? -1 : 1) * (150 + Math.random() * 170);
+        ball.vz = 180;
+        if (g.team === 0) state.savesHome++; else state.savesAway++;
+        playKick(320);
+        break;
+      }
+    }
+  }
   // pick up: a slow ball near a player is trapped and dribbled
   if (speed < 420) {
     for (let i = 0; i < players.length; i++) {
@@ -463,6 +605,7 @@ function updateBall(dt) {
       if (p.kickCooldown > 0.2) continue;
       if (dist(ball.x, ball.y, p.x, p.y) < 26) {
         ball.carrier = i;
+        ball.shotErr = 0;
         state.possession = p.team === 0 ? 'home' : 'away';
         if (p.team === 0) state.controlled = i;
         ball.vx = 0; ball.vy = 0; ball.vz = 0;
@@ -496,9 +639,50 @@ function updateBall(dt) {
   }
 }
 
+function updateTackles(dt) {
+  // a defender glued to the carrier for a beat pokes the ball loose
+  if (ball.carrier < 0) return;
+  const c = players[ball.carrier];
+  for (let i = 0; i < players.length; i++) {
+    const p = players[i];
+    if (p.team === c.team || p.role === 'GK') continue;
+    const d = dist(ball.x, ball.y, p.x, p.y);
+    if (d < 30) {
+      // a sprinting carrier is easier to rob: the press builds twice as fast
+      p.press += dt * (c.sprinting ? 2.2 : 1);
+      if (p.press > 0.32) {
+        const a = Math.atan2(ball.y - p.y, ball.x - p.x) + (Math.random() - 0.5) * 1.2;
+        ball.carrier = -1;
+        ball.vx = Math.cos(a) * 240; ball.vy = Math.sin(a) * 240; ball.vz = 70;
+        ball.shotErr = 0;
+        p.press = 0; p.kickCooldown = 0.9;
+        c.kickCooldown = 0.5; // the tackled carrier cannot trap it straight back
+        state.possession = p.team === 0 ? 'home' : 'away';
+        playKick(240);
+      }
+    } else if (d > 60) p.press = 0;
+  }
+}
+
 function update(dt) {
   if (state.phase === 'play') {
     state.timeLeft -= dt;
+    state.kickoffHold = Math.max(0, state.kickoffHold - dt);
+    state.settleTimer = Math.max(0, state.settleTimer - dt);
+    // a kickoff is a pass, never a dribble from the spot: the taker lays it off
+    // to midfield within half a second, whether the taker is human or AI
+    if (state.autoLayoff > 0) {
+      if (ball.carrier !== state.kickoffTaker) state.autoLayoff = 0;
+      else {
+        state.autoLayoff -= dt;
+        if (state.autoLayoff <= 0 && ball.carrier >= 0) {
+          const p = players[ball.carrier];
+          const mf = players[(p.team === 0 ? 0 : 5) + 3];
+          shootBall(ball.carrier, { x: mf.x + mf.vx * 0.25, y: mf.y + mf.vy * 0.25 }, 520, false);
+          if (state.controlled === state.kickoffTaker) state.controlled = (p.team === 0 ? 0 : 5) + 3;
+        }
+      }
+    }
     if (state.possession === 'home') state.possHome += dt; else state.possAway += dt;
     state.goalFlash = Math.max(0, state.goalFlash - dt * 0.5);
     updatePlayerControlled(dt);
@@ -510,6 +694,7 @@ function update(dt) {
       p.y = clamp(p.y, PITCH.y + 8, PITCH.y + PITCH.h - 8);
     }
     updateBall(dt);
+    updateTackles(dt);
     // switch control to the home player nearest the ball when we lose it
     if (ball.carrier < 0 || ball.carrier >= 5) {
       const n = nearestToBall(0);
@@ -950,7 +1135,7 @@ function drawEndScreen() {
   ctx.fillStyle = '#c8d4ea';
   ctx.font = '20px system-ui, sans-serif';
   ctx.fillText('射门  ' + HOME_NAME + ' ' + state.shotsHome + '  ·  ' + AWAY_NAME + ' ' + state.shotsAway +
-    '      控球率  ' + possPct + '%  ·  点亮灯光 ' + state.lampsLit + ' 盏', W / 2, 486);
+    '      控球率  ' + possPct + '%  ·  点亮灯光 ' + state.lampsLit + ' 盏  ·  扑救 ' + state.savesHome + '–' + state.savesAway, W / 2, 486);
   // restart button
   ctx.fillStyle = '#ffd65a';
   roundRect(W / 2 - 150, 560, 300, 52, 12);
@@ -987,6 +1172,7 @@ function setupShot(mode) {
   state.scoreHome = 0; state.scoreAway = 0;
   state.lampsLit = 0;
   state.shotsHome = 0; state.shotsAway = 0;
+  state.savesHome = 0; state.savesAway = 0;
   state.possHome = 61; state.possAway = 46;
   resetPositions(0);
 
